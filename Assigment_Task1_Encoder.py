@@ -1,4 +1,5 @@
 #
+import argparse
 import numpy as np
 from datasets import load_dataset
 from sentence_transformers import SentenceTransformer, CrossEncoder
@@ -7,12 +8,17 @@ from sentence_transformers import SentenceTransformer, CrossEncoder
 from sklearn.metrics.pairwise import cosine_similarity
 # for computing cosine similarity between vectors
 
-# ─── Configuration ────────────────────────────────────────────────────────────
+# ─── Configuration ────────────────────────────────────────────────────────────────────────────
 TOP_K          = 5       # top results to return per method
 RETRIEVE_K     = 50      # candidates fetched before cross-encoder re-ranking
 DATASET_SAMPLE = 500     # keep small to control cost & speed
 
-# ─── 1. Load app_reviews dataset from Hugging Face ────────────────────────────
+parser = argparse.ArgumentParser()
+parser.add_argument("--query", default="app crashes frequently and loses all my data")
+args = parser.parse_args()
+QUERY = args.query
+
+# ─── 1. Load app_reviews dataset from Hugging Face ────────────────────────────────────────────
 print("Loading app_reviews dataset ...")
 dataset = load_dataset("sealuzh/app_reviews", split="train") 
 # load the "app_reviews" dataset from Hugging Face, using the "train" split
@@ -21,10 +27,10 @@ reviews = [row["review"] for row in dataset.select(range(DATASET_SAMPLE))]
 # select the first DATASET_SAMPLE rows from the dataset and extract the "review" field into a list.
 
 print(f"Loaded {len(reviews)} reviews.\n")
+BI_MODEL    = SentenceTransformer("all-MiniLM-L6-v2")
+CROSS_MODEL = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
 
-QUERY = "app crashes frequently and loses all my data"
-
-# ─── Helper: pretty-print results ─────────────────────────────────────────────
+# ─── Helper: pretty-print results ──────────────────────────────────────────────────────────────────────────────────
 def print_results(title, results):
     print(f"\n{'='*65}") # print a line of 65 equal signs for formatting
     print(f"  {title}")
@@ -34,21 +40,19 @@ def print_results(title, results):
         preview = text[:120].replace("\n", " ") 
         # take the first 120 characters of the text and replace newlines with spaces for a clean preview
         print(f"  {rank}. [Score: {score:>7.4f}]  {preview}...")
-         # print the rank, score (formatted to 4 decimal places), and the preview of the text
+        # print the rank, score (formatted to 4 decimal places), and the preview of the text
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # METHOD 1 – Open-source Bi-Encoder ONLY  (no cross-encoder), Open sourece encoder without cross encoder re-ranking.
 # Sematic search using only a bi-encoder (no cross-encoder re-ranking). Fast but less precise.
 # ═══════════════════════════════════════════════════════════════════════════════
-def method1_opensource_biencoder(query, docs, top_k=TOP_K):
+def method1_opensource_biencoder(query, docs, top_k=TOP_K, model=BI_MODEL):
     """
     Encodes all docs and the query with a bi-encoder, then ranks by
     cosine similarity. Fast but less precise than re-ranking.
     """
-    model       = SentenceTransformer("all-MiniLM-L6-v2") 
-    # load the pre-trained bi-encoder model "all-MiniLM-L6-v2" from the SentenceTransformer library
     doc_embs    = model.encode(docs, show_progress_bar=True, convert_to_numpy=True)
-     # encode all the documents into embeddings (vectors) using the bi-encoder model, with a progress bar and convert the output to numpy arrays
+    # encode all the documents into embeddings (vectors) using the bi-encoder model, with a progress bar and convert the output to numpy arrays
     q_emb       = model.encode([query], convert_to_numpy=True) 
     # encode the query into an embedding (vector) using the bi-encoder model, and convert the output to a numpy array
     scores      = cosine_similarity(q_emb, doc_embs)[0] 
@@ -56,27 +60,25 @@ def method1_opensource_biencoder(query, docs, top_k=TOP_K):
     top_indices = np.argsort(scores)[::-1][:top_k] 
     # get the indices of the top_k highest scores, sorted in descending order
     return [(float(scores[i]), docs[i]) for i in top_indices]
- # return a list of tuples containing the score and corresponding document for the top_k results   
+    # return a list of tuples containing the score and corresponding document for the top_k results
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # METHOD 2 – Open-source Bi-Encoder + Cross-Encoder re-ranking
 # ═══════════════════════════════════════════════════════════════════════════════
-def method2_opensource_crossencoder(query, docs, top_k=TOP_K, retrieve_k=RETRIEVE_K):
+def method2_opensource_crossencoder(query, docs, top_k=TOP_K, retrieve_k=RETRIEVE_K, bi_model=BI_MODEL, cross_model=CROSS_MODEL):
     """
     Step 1: bi-encoder retrieves top-retrieve_k candidates quickly.
     Step 2: cross-encoder re-ranks those candidates more precisely.
     """
     # Bi-encoder retrieval
-    bi_model   = SentenceTransformer("all-MiniLM-L6-v2")
     doc_embs   = bi_model.encode(docs, show_progress_bar=True, convert_to_numpy=True)
     q_emb      = bi_model.encode([query], convert_to_numpy=True)
     bi_scores  = cosine_similarity(q_emb, doc_embs)[0]
     cand_idx   = np.argsort(bi_scores)[::-1][:retrieve_k]
-     # indices of top retrieve_k candidates :: sorted by bi-encoder scores and ::-1 for descending order
+    # indices of top retrieve_k candidates :: sorted by bi-encoder scores and ::-1 for descending order
     candidates = [docs[i] for i in cand_idx] # get the candidate documents based on the indices
 
     # Cross-encoder re-ranking
-    cross_model  = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
     pairs        = [[query, c] for c in candidates]
     cross_scores = cross_model.predict(pairs)
     reranked_idx = np.argsort(cross_scores)[::-1][:top_k]
@@ -96,7 +98,7 @@ def jaccard(results_a, results_b):
 def avg_score(results):
     return np.mean([s for s, _ in results])
 
-# ─── Run Methods 1 & 2 ────────────────────────────────────────────────────────
+# ─── Run Methods 1 & 2 ─────────────────────────────────────────────────────────────────────────────────────────────
 print(f'Query: "{QUERY}"\n')
 
 print("Method 1: Open-source Bi-Encoder (no cross-encoder) ...")
@@ -107,7 +109,7 @@ print("\nMethod 2: Open-source Bi-Encoder + Cross-Encoder ...")
 r2 = method2_opensource_crossencoder(QUERY, reviews)
 print_results("Method 2 — Open-source Bi-Encoder + Cross-Encoder", r2)
 
-# ─── Accuracy / Difference Summary ───────────────────────────────────────────
+# ─── Accuracy / Difference Summary ────────────────────────────────────────────────────────────────────────────────────
 print(f"\n{'='*65}")
 print("  ACCURACY COMPARISON SUMMARY  (Methods 1 & 2)")
 print(f"{'='*65}")
